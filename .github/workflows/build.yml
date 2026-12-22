@@ -1,1 +1,262 @@
-.github/workflows/build.yml
+name: Build Workstation APK
+on: [push, workflow_dispatch]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create app files
+        run: |
+          mkdir -p app/src/main/java/com/workstation/app
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral(); maven { url 'https://jitpack.io' } } }
+          include ':app'
+          EOF
+
+          echo "android.useAndroidX=true" > gradle.properties
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.workstation.app'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.workstation.app'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          dependencies { implementation 'com.github.pedroSG94.RootEncoder:library:2.4.9' }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.INTERNET"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <application android:label="Workstation" android:theme="@android:style/Theme.DeviceDefault">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".CaptureService" android:exported="false"
+                      android:foregroundServiceType="mediaProjection|microphone"/>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/workstation/app/MainActivity.java <<'EOF'
+          package com.workstation.app;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.content.pm.PackageManager;
+          import android.media.projection.MediaProjectionManager;
+          import android.os.Bundle;
+          import android.text.InputType;
+          import android.widget.*;
+
+          public class MainActivity extends Activity {
+              private EditText key;
+              private String pending;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setPadding(48, 160, 48, 48);
+                  TextView title = new TextView(this);
+                  title.setText("Workstation");
+                  title.setTextSize(28);
+                  box.addView(title);
+                  key = new EditText(this);
+                  key.setHint("YouTube stream key");
+                  key.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+                  box.addView(key);
+                  add(box, "Record", () -> begin("record"));
+                  add(box, "Go Live", () -> begin("live"));
+                  add(box, "Stop", () -> stopService(new Intent(this, CaptureService.class)));
+                  setContentView(box);
+                  requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO,
+                          Manifest.permission.POST_NOTIFICATIONS}, 1);
+              }
+
+              private void add(LinearLayout box, String text, Runnable action) {
+                  Button button = new Button(this);
+                  button.setText(text);
+                  button.setOnClickListener(v -> action.run());
+                  box.addView(button);
+              }
+
+              private void begin(String mode) {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      Toast.makeText(this, "Mic permission dein (App settings)", Toast.LENGTH_LONG).show();
+                      return;
+                  }
+                  if (mode.equals("live") && key.getText().toString().trim().isEmpty()) {
+                      Toast.makeText(this, "Pehle stream key daalein", Toast.LENGTH_SHORT).show();
+                      return;
+                  }
+                  pending = mode;
+                  if (CaptureService.active) send(0, null);
+                  else startActivityForResult(getSystemService(MediaProjectionManager.class)
+                          .createScreenCaptureIntent(), 2);
+              }
+
+              @Override
+              protected void onActivityResult(int request, int result, Intent data) {
+                  super.onActivityResult(request, result, data);
+                  if (request == 2 && result == RESULT_OK) send(result, data);
+              }
+
+              private void send(int code, Intent data) {
+                  Intent i = new Intent(this, CaptureService.class);
+                  i.putExtra("mode", pending);
+                  i.putExtra("code", code);
+                  i.putExtra("data", data);
+                  i.putExtra("key", key.getText().toString().trim());
+                  startForegroundService(i);
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/workstation/app/CaptureService.java <<'EOF'
+          package com.workstation.app;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.ServiceInfo;
+          import android.net.Uri;
+          import android.os.*;
+          import android.provider.MediaStore;
+          import android.widget.Toast;
+          import com.pedro.common.ConnectChecker;
+          import com.pedro.library.rtmp.RtmpDisplay;
+          import java.io.*;
+          import java.nio.file.Files;
+
+          public class CaptureService extends Service implements ConnectChecker {
+              static boolean active = false;
+              private RtmpDisplay display;
+              private File file;
+              private final Handler main = new Handler(Looper.getMainLooper());
+
+              @Override
+              public IBinder onBind(Intent i) { return null; }
+
+              @Override
+              public int onStartCommand(Intent i, int flags, int id) {
+                  if (i == null) { stopSelf(); return START_NOT_STICKY; }
+                  NotificationManager nm = getSystemService(NotificationManager.class);
+                  nm.createNotificationChannel(new NotificationChannel("c", "Capture",
+                          NotificationManager.IMPORTANCE_LOW));
+                  Notification n = new Notification.Builder(this, "c")
+                          .setContentTitle("Workstation chal raha hai")
+                          .setSmallIcon(android.R.drawable.presence_video_online)
+                          .setContentIntent(PendingIntent.getActivity(this, 0,
+                                  new Intent(this, MainActivity.class), PendingIntent.FLAG_IMMUTABLE))
+                          .build();
+                  try {
+                      startForeground(1, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION
+                              | (Build.VERSION.SDK_INT >= 30 ? ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE : 0));
+                      if (display == null) {
+                          display = new RtmpDisplay(this, true, this);
+                          Intent data = i.getParcelableExtra("data");
+                          display.setIntentResult(i.getIntExtra("code", 0), data);
+                          int dpi = getResources().getDisplayMetrics().densityDpi;
+                          if (!display.prepareVideo(720, 1280, 30, 2500000, 0, dpi)
+                                  || !display.prepareAudio(128000, 44100, true)) {
+                              throw new IllegalStateException("Phone encoder support nahi karta");
+                          }
+                      }
+                      if ("record".equals(i.getStringExtra("mode"))) {
+                          if (!display.isRecording()) {
+                              file = new File(getExternalFilesDir(null),
+                                      "ws_" + System.currentTimeMillis() + ".mp4");
+                              display.startRecord(file.getAbsolutePath());
+                              toast("Recording shuru");
+                          }
+                      } else if (!display.isStreaming()) {
+                          display.startStream("rtmp://a.rtmp.youtube.com/live2/" + i.getStringExtra("key"));
+                      }
+                      active = true;
+                  } catch (Exception e) {
+                      toast("Error: " + e.getMessage());
+                      stopSelf();
+                  }
+                  return START_NOT_STICKY;
+              }
+
+              @Override
+              public void onDestroy() {
+                  active = false;
+                  if (display != null) {
+                      if (display.isStreaming()) display.stopStream();
+                      if (display.isRecording()) {
+                          display.stopRecord();
+                          saveToGallery();
+                      }
+                  }
+                  super.onDestroy();
+              }
+
+              private void saveToGallery() {
+                  try {
+                      ContentValues v = new ContentValues();
+                      v.put(MediaStore.Video.Media.DISPLAY_NAME, file.getName());
+                      v.put(MediaStore.Video.Media.MIME_TYPE, "video/mp4");
+                      v.put(MediaStore.Video.Media.RELATIVE_PATH, "Movies/Workstation");
+                      Uri uri = getContentResolver().insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, v);
+                      try (OutputStream out = getContentResolver().openOutputStream(uri)) {
+                          Files.copy(file.toPath(), out);
+                      }
+                      file.delete();
+                      toast("Video Movies/Workstation mein save ho gaya");
+                  } catch (Exception e) {
+                      toast("Gallery mein save nahi hua");
+                  }
+              }
+
+              private void toast(String s) {
+                  main.post(() -> Toast.makeText(getApplicationContext(), s, Toast.LENGTH_LONG).show());
+              }
+
+              public void onConnectionStarted(String url) {}
+              public void onConnectionSuccess() { toast("Live connect ho gaya"); }
+              public void onConnectionFailed(String reason) {
+                  main.post(() -> {
+                      toast("Live fail: " + reason);
+                      if (display != null) display.stopStream();
+                      if (display != null && !display.isRecording()) stopSelf();
+                  });
+              }
+              public void onNewBitrate(long bitrate) {}
+              public void onDisconnect() {}
+              public void onAuthError() { toast("Stream key galat hai"); }
+              public void onAuthSuccess() {}
+          }
+          EOF
+      - name: Build
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Workstation-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
